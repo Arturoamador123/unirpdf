@@ -1,4 +1,4 @@
-﻿from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Request
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, FileResponse
 from fastapi.background import BackgroundTasks
@@ -7,12 +7,20 @@ import io
 import json
 import os
 import re
+import sys
 import tempfile
 import base64
 import traceback
 import subprocess
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageEnhance, ImageOps
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+try:
+    import pdfplumber
+except Exception:
+    pdfplumber = None
 
 import docx
 from docx import Document as DocxDocument
@@ -24,7 +32,8 @@ from pptx import Presentation
 from pptx.util import Inches as PptxInches, Pt as PptxPt
 from pptx.dml.color import RGBColor as PptxRGBColor
 
-import xlsxwriter
+from excel_utils import generate_csv_from_pages, generate_excel_openpyxl
+from agregados import build_agregados_filename, extract_agregados_data, generate_agregados_excel
 
 # Aumentar lÃ­mite de campo form para python-multipart (permite imÃ¡genes grandes en base64)
 try:
@@ -47,6 +56,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "bmp", "tiff", "tif"}
@@ -187,26 +197,38 @@ async def edit_pdf(request: Request):
 # =====================================================================
 # 2. OCR (Windows nativo o Tesseract en Linux/nube) & IMAGE TABLE DETECTION
 # =====================================================================
+def preprocess_image_for_ocr(im: Image.Image) -> Image.Image:
+    """Applies grayscale, autocontrast, and sharpness to improve OCR on blurry scans/photos."""
+    gray = ImageOps.grayscale(im)
+    contrasted = ImageOps.autocontrast(gray, cutoff=1)
+    sharpened = ImageEnhance.Sharpness(contrasted).enhance(1.6)
+    return sharpened.convert("RGB")
+
+
 def run_tesseract_ocr(image_path: str):
     """
     OCR con Tesseract (para servidores Linux/nube). Requiere el paquete `pytesseract`
-    y el programa `tesseract-ocr` (con idioma espaÃ±ol `tesseract-ocr-spa`) instalados.
+    y el programa `tesseract-ocr` (con idioma español `tesseract-ocr-spa`) instalados.
     Devuelve lista de tuplas (x0, y0, x1, y1, texto).
     """
     try:
         import pytesseract
     except Exception:
-        print("pytesseract no estÃ¡ instalado; OCR no disponible en este servidor.")
+        print("pytesseract no está instalado; OCR no disponible en este servidor.")
         return []
     try:
         with Image.open(image_path) as im:
-            rgb = im.convert("RGB")
+            orig_w, orig_h = im.size
+            scale = 2.0 if orig_w < 1400 else 1.0
+            proc = preprocess_image_for_ocr(im)
+            if scale > 1.0:
+                proc = proc.resize((int(orig_w * scale), int(orig_h * scale)), Image.Resampling.LANCZOS)
             try:
                 langs = pytesseract.get_languages(config="")
             except Exception:
                 langs = []
             lang = "spa+eng" if "spa" in langs else "eng"
-            data = pytesseract.image_to_data(rgb, lang=lang, output_type=pytesseract.Output.DICT)
+            data = pytesseract.image_to_data(proc, lang=lang, output_type=pytesseract.Output.DICT)
         words = []
         for i, txt in enumerate(data.get("text", [])):
             txt = (txt or "").strip()
@@ -217,7 +239,7 @@ def run_tesseract_ocr(image_path: str):
             if not txt or conf < 0:
                 continue
             x, y, w, h = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
-            words.append((float(x), float(y), float(x + w), float(y + h), txt))
+            words.append((float(x) / scale, float(y) / scale, float(x + w) / scale, float(y + h) / scale, txt))
         return words
     except Exception as e:
         print(f"Error en run_tesseract_ocr: {e}")
@@ -241,21 +263,14 @@ def run_windows_ocr(image_path: str):
     try:
         with Image.open(image_path) as im:
             orig_w, orig_h = im.size
-            scale = 1.0
-            # Upscale smaller images so OCR accurately detects small table text
-            if orig_w < 1400:
-                scale = 2.0
+            scale = 2.0 if orig_w < 1400 else 1.0
+            proc = preprocess_image_for_ocr(im)
+            if scale > 1.0:
                 new_size = (int(orig_w * scale), int(orig_h * scale))
-                upscaled = im.convert("RGB").resize(new_size, Image.Resampling.LANCZOS)
-                fd_tmp, ocr_img_path = tempfile.mkstemp(suffix=".png")
-                os.close(fd_tmp)
-                upscaled.save(ocr_img_path, "PNG")
-            elif im.mode not in ("RGB", "RGBA", "L"):
-                fd_tmp, ocr_img_path = tempfile.mkstemp(suffix=".png")
-                os.close(fd_tmp)
-                im.convert("RGB").save(ocr_img_path, "PNG")
-            else:
-                ocr_img_path = image_path
+                proc = proc.resize(new_size, Image.Resampling.LANCZOS)
+            fd_tmp, ocr_img_path = tempfile.mkstemp(suffix=".png")
+            os.close(fd_tmp)
+            proc.save(ocr_img_path, "PNG")
     except Exception as e:
         print(f"Error preparing image for OCR: {e}")
         return []
@@ -355,23 +370,76 @@ try {
     return words_out
 
 
+def _smart_join_cell_lines(val: str, is_header: bool = False, is_description_col: bool = False) -> str:
+    """
+    Joins multi-line text inside a table cell:
+    - Preserves spaces between words in description columns.
+    - Joins mid-word/mid-code wraps without adding bogus spaces (e.g. 'CNLAB\\n0997' -> 'CNLAB0997',
+      'LABORAT\\nORIO' -> 'LABORATORIO', 'PROVEEDO\\nR' -> 'PROVEEDOR').
+    """
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if not s:
+        return ""
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in s.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    if len(lines) == 1:
+        return lines[0]
+
+    result = lines[0]
+    for nxt in lines[1:]:
+        if result.endswith("-"):
+            result += nxt
+        elif is_header:
+            if len(nxt) <= 4 and re.fullmatch(r"[A-Za-zÁÉÍÓÚÑáéíóúñ0-9]+", nxt):
+                result += nxt
+            else:
+                result += " " + nxt
+        elif is_description_col:
+            result += " " + nxt
+        else:
+            # Non-description data cell (codes, service category, amounts):
+            # if both lines are single tokens (no spaces), it's a wrapped word/code
+            if " " not in result.split("\n")[-1] and " " not in nxt:
+                result += nxt
+            else:
+                result += " " + nxt
+    return re.sub(r"\s+", " ", result).strip()
+
+
 def clean_table_rows(rows):
     """Cleans a 2D table array, normalizing strings and stripping completely empty rows/columns."""
     if not rows:
         return []
-    cleaned = []
     max_cols = max((len(r) for r in rows), default=0)
     if max_cols == 0:
         return []
 
-    for r in rows:
+    # Detect description columns from the first few rows (headers)
+    desc_cols = set()
+    for r in rows[:3]:
+        for c_idx, cell_val in enumerate(r):
+            h_up = re.sub(r"\s+", " ", str(cell_val or "")).upper()
+            if any(k in h_up for k in ("DESC", "ESTUDIO", "CONCEPTO", "DETALLE", "OBSERVA", "NOMBRE")) and "TIPO DE" not in h_up:
+                desc_cols.add(c_idx)
+
+    cleaned = []
+    for r_idx, r in enumerate(rows):
         norm_row = []
         for c_idx in range(max_cols):
             val = r[c_idx] if c_idx < len(r) else ""
-            if val is None:
-                val = ""
-            val = re.sub(r"\s+", " ", str(val)).strip()
-            norm_row.append(val)
+            val_up = str(val or "").upper()
+            looks_like_hdr = r_idx == 0 or (
+                r_idx <= 3 and any(k in val_up for k in ("CODIGO", "CODIG", "PROVEED", "CALLMED", "CALLM", "PRECIO", "COSTO", "TIPO DE"))
+            )
+            norm_val = _smart_join_cell_lines(
+                val,
+                is_header=looks_like_hdr,
+                is_description_col=(c_idx in desc_cols),
+            )
+            norm_row.append(norm_val)
         if any(cell != "" for cell in norm_row):
             cleaned.append(norm_row)
 
@@ -390,6 +458,29 @@ def clean_table_rows(rows):
         [row[c_idx] for c_idx in non_empty_cols]
         for row in cleaned
     ]
+
+    # Collapse phantom sparse columns caused by merged header/metadata rows above a main table
+    if len(final_rows) >= 4 and len(final_rows[0]) >= 3:
+        changed = True
+        while changed and len(final_rows[0]) >= 3:
+            changed = False
+            ncols = len(final_rows[0])
+            nrows = len(final_rows)
+            for c in range(ncols - 1):
+                col_a = [r[c] for r in final_rows]
+                col_b = [r[c + 1] for r in final_rows]
+                non_a = sum(1 for v in col_a if v != "")
+                non_b = sum(1 for v in col_b if v != "")
+                overlap = sum(1 for a, b in zip(col_a, col_b) if a != "" and b != "")
+                if overlap == 0 and (non_a <= max(2, nrows * 0.25) or non_b <= max(2, nrows * 0.25)):
+                    merged_rows = []
+                    for r in final_rows:
+                        merged_val = (r[c] + " " + r[c + 1]).strip() if (r[c] and r[c + 1]) else (r[c] or r[c + 1])
+                        merged_rows.append(r[:c] + [merged_val] + r[c + 2:])
+                    final_rows = merged_rows
+                    changed = True
+                    break
+
     return final_rows
 
 
@@ -575,8 +666,8 @@ def extract_tables_from_words(words, page_width: float, page_height: float, excl
                 visual_lines.append({"cy": cy, "words": [w]})
 
     # 2. Within each visual line, merge adjacent words that belong to the same cell/phrase
-    # Words in the same phrase have a small horizontal gap; words in different table columns have a larger gap
-    cell_gap_threshold = max(median_h * 0.95, page_width * 0.018, 9.0)
+    # Use a balanced gap threshold so prose phrases stay together while separate columns stay apart
+    cell_gap_threshold = max(median_h * 1.1, 8.0)
     line_segments = []
     for vline in visual_lines:
         lwords = sorted(vline["words"], key=lambda w: w[0])
@@ -599,18 +690,20 @@ def extract_tables_from_words(words, page_width: float, page_height: float, excl
             "y1": max(s["y1"] for s in segs),
             "cy": vline["cy"],
             "segments": segs,
+            "is_continuation": False,
         })
 
-    # 3. Identify contiguous groups of lines that have >= 2 columns (allowing 1 single-segment line inside if close)
+    # 3. Identify contiguous groups of lines that have >= 2 columns,
+    #    allowing wrapped single-column continuation lines close to the previous row
     table_candidates = []
     curr_group = []
-    for idx, lseg in enumerate(line_segments):
+    for lseg in line_segments:
         is_multi = len(lseg["segments"]) >= 2
         if is_multi:
             if curr_group:
                 prev_y1 = curr_group[-1]["y1"]
                 if (lseg["y0"] - prev_y1) > median_h * 4.5:
-                    if len(curr_group) >= 2:
+                    if sum(1 for g in curr_group if not g["is_continuation"]) >= 2:
                         table_candidates.append(curr_group)
                     curr_group = [lseg]
                 else:
@@ -618,28 +711,72 @@ def extract_tables_from_words(words, page_width: float, page_height: float, excl
             else:
                 curr_group = [lseg]
         else:
-            if len(curr_group) >= 2:
+            # Check if this single-segment line is a wrapped continuation of the previous row
+            if curr_group and (lseg["y0"] - curr_group[-1]["y1"]) <= median_h * 1.8:
+                seg_w = lseg["segments"][0]["x1"] - lseg["segments"][0]["x0"]
+                if seg_w < page_width * 0.65:
+                    lseg["is_continuation"] = True
+                    curr_group.append(lseg)
+                    continue
+            if sum(1 for g in curr_group if not g["is_continuation"]) >= 2:
                 table_candidates.append(curr_group)
             curr_group = []
 
-    if len(curr_group) >= 2:
+    if sum(1 for g in curr_group if not g["is_continuation"]) >= 2:
         table_candidates.append(curr_group)
+
+    def _compute_column_bands(group):
+        """Projects segment [x0, x1] intervals to find vertical column bands separated by gutters."""
+        intervals = sorted(
+            [(s["x0"], s["x1"]) for line in group for s in line["segments"]],
+            key=lambda iv: iv[0],
+        )
+        if not intervals:
+            return []
+        bands = [list(intervals[0])]
+        gutter_tol = max(cell_gap_threshold * 0.6, 4.0)
+        for x0, x1 in intervals[1:]:
+            if x0 <= bands[-1][1] + gutter_tol:
+                bands[-1][1] = max(bands[-1][1], x1)
+            else:
+                bands.append([x0, x1])
+        return [(b[0], b[1]) for b in bands]
+
+    def _assign_segment_to_band(seg, bands):
+        cx = (seg["x0"] + seg["x1"]) / 2.0
+        # Prefer band containing segment center or overlapping most
+        best_c = None
+        best_overlap = -1.0
+        for c_idx, (bx0, bx1) in enumerate(bands):
+            overlap = min(seg["x1"], bx1) - max(seg["x0"], bx0)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_c = c_idx
+        if best_overlap > 0 and best_c is not None:
+            return best_c
+        return min(range(len(bands)), key=lambda c: abs(cx - (bands[c][0] + bands[c][1]) / 2.0))
 
     detected_tables = []
     for group in table_candidates:
-        # Determine column anchors from segment x0 positions
-        all_x0s = [s["x0"] for line in group for s in line["segments"]]
-        col_anchors = cluster_1d_positions(all_x0s, tolerance=max(cell_gap_threshold * 1.4, page_width * 0.04))
-        if len(col_anchors) < 2:
+        col_bands = _compute_column_bands(group)
+        if len(col_bands) < 2:
             continue
 
-        num_cols = len(col_anchors)
+        num_cols = len(col_bands)
         rows_matrix = []
         for line in group:
+            if line["is_continuation"] and rows_matrix:
+                for seg in line["segments"]:
+                    best_c = _assign_segment_to_band(seg, col_bands)
+                    if rows_matrix[-1][best_c]:
+                        rows_matrix[-1][best_c] += "\n" + seg["text"]
+                    else:
+                        rows_matrix[-1][best_c] = seg["text"]
+                continue
+
             row_cells = [""] * num_cols
             for seg in line["segments"]:
-                # Assign segment to nearest column anchor
-                best_c = min(range(num_cols), key=lambda c: abs(seg["x0"] - col_anchors[c]))
+                best_c = _assign_segment_to_band(seg, col_bands)
                 if row_cells[best_c]:
                     row_cells[best_c] += " " + seg["text"]
                 else:
@@ -647,6 +784,46 @@ def extract_tables_from_words(words, page_width: float, page_height: float, excl
             rows_matrix.append(row_cells)
 
         cleaned = clean_table_rows(rows_matrix)
+        # Consolidate orphan partial rows (e.g. 'CNLAB'+'LABORAT' above and '0740'+'ORIO' below a main row)
+        if len(cleaned) >= 2 and len(cleaned[0]) >= 4:
+            ncols = len(cleaned[0])
+            consolidated = []
+            i = 0
+            while i < len(cleaned):
+                row = cleaned[i]
+                filled = [c for c in range(ncols) if row[c] != ""]
+                is_sparse = len(filled) <= max(2, ncols // 3)
+                if is_sparse and i + 1 < len(cleaned):
+                    nxt = cleaned[i + 1]
+                    nxt_filled = [c for c in range(ncols) if nxt[c] != ""]
+                    # If sparse row fits into empty slots of next main row, merge down
+                    if len(nxt_filled) > len(filled) and all(nxt[c] == "" for c in filled):
+                        merged_r = [
+                            (row[c] + "\n" + nxt[c]).strip() if (row[c] and nxt[c]) else (row[c] or nxt[c])
+                            for c in range(ncols)
+                        ]
+                        cleaned[i + 1] = merged_r
+                        i += 1
+                        continue
+                if is_sparse and consolidated:
+                    prev = consolidated[-1]
+                    prev_filled = [c for c in range(ncols) if prev[c] != ""]
+                    # Merge up into previous row if sparse row continues wrapped cells of prev row
+                    if len(prev_filled) >= len(filled):
+                        consolidated[-1] = [
+                            _smart_join_cell_lines(
+                                (prev[c] + "\n" + row[c]).strip() if (prev[c] and row[c]) else (prev[c] or row[c]),
+                                is_header=False,
+                                is_description_col=False,
+                            )
+                            for c in range(ncols)
+                        ]
+                        i += 1
+                        continue
+                consolidated.append(row)
+                i += 1
+            cleaned = clean_table_rows(consolidated)
+
         if len(cleaned) >= 2 and len(cleaned[0]) >= 2:
             tx0 = min(s["x0"] for line in group for s in line["segments"])
             ty0 = min(line["y0"] for line in group)
@@ -761,295 +938,179 @@ def analyze_source_file(input_path: str, ext: str):
             "text_blocks": text_blocks,
             "images": embedded_images,
             "page_png": page_png,
+            "from_ocr": True,
+            "raw_text": "\n".join(tb["text"] for tb in text_blocks),
         })
         return pages_data
 
-    # PDF Processing
+    # PDF Processing (open with pdfplumber if available for higher-accuracy native tables)
+    plumber_doc = None
+    if pdfplumber is not None:
+        try:
+            plumber_doc = pdfplumber.open(input_path)
+        except Exception as e:
+            print(f"pdfplumber open warning: {e}")
+
     doc = fitz.open(input_path)
-    for page_idx in range(len(doc)):
-        page = doc[page_idx]
-        pw = float(page.rect.width)
-        ph = float(page.rect.height)
+    try:
+        for page_idx in range(len(doc)):
+            page = doc[page_idx]
+            pw = float(page.rect.width)
+            ph = float(page.rect.height)
 
-        pix = page.get_pixmap(dpi=150)
-        page_png = pix.tobytes("png")
+            pix = page.get_pixmap(dpi=200)
+            page_png = pix.tobytes("png")
 
-        tables = []
-        # 1. Try PyMuPDF native table detection (lines strategy first)
-        try:
-            found_tabs = page.find_tables(strategy="lines")
-            for tab in found_tabs.tables:
-                cleaned = clean_table_rows(tab.extract())
-                if len(cleaned) >= 2 and len(cleaned[0]) >= 2:
-                    tables.append({
-                        "bbox": tuple(tab.bbox),
-                        "rows": cleaned,
-                    })
-        except Exception as e:
-            print(f"PyMuPDF find_tables error on page {page_idx + 1}: {e}")
+            tables = []
+            # 1. Try pdfplumber first for accurate cell boundaries on native PDFs
+            if plumber_doc is not None and page_idx < len(plumber_doc.pages):
+                try:
+                    p_page = plumber_doc.pages[page_idx]
+                    p_tables = p_page.find_tables()
+                    for p_tab in p_tables:
+                        cleaned = clean_table_rows(p_tab.extract())
+                        if len(cleaned) >= 2 and len(cleaned[0]) >= 2:
+                            tables.append({
+                                "bbox": tuple(p_tab.bbox),
+                                "rows": cleaned,
+                            })
+                except Exception as e:
+                    print(f"pdfplumber find_tables error on page {page_idx + 1}: {e}")
 
-        raw_words = page.get_text("words")  # (x0, y0, x1, y1, "word", block_no, line_no, word_no)
-        words = [(w[0], w[1], w[2], w[3], w[4]) for w in raw_words]
+            # 2. Fallback to PyMuPDF native table detection if pdfplumber found none
+            if not tables:
+                try:
+                    found_tabs = page.find_tables(strategy="lines")
+                    for tab in found_tabs.tables:
+                        cleaned = clean_table_rows(tab.extract())
+                        if len(cleaned) >= 2 and len(cleaned[0]) >= 2:
+                            tables.append({
+                                "bbox": tuple(tab.bbox),
+                                "rows": cleaned,
+                            })
+                except Exception as e:
+                    print(f"PyMuPDF find_tables error on page {page_idx + 1}: {e}")
 
-        if words:
-            # Also detect borderless/text-aligned tables outside already-detected bordered tables
-            existing_bboxes = [t["bbox"] for t in tables]
-            aligned_tables = extract_tables_from_words(words, pw, ph, exclude_bboxes=existing_bboxes)
-            tables.extend(aligned_tables)
+            raw_words = page.get_text("words")  # (x0, y0, x1, y1, "word", block_no, line_no, word_no)
+            words = [(w[0], w[1], w[2], w[3], w[4]) for w in raw_words]
+            from_ocr = False
+            raw_text = page.get_text("text") or ""
 
-            all_table_bboxes = [t["bbox"] for t in tables]
-            # Extract text blocks outside tables using PyMuPDF dict blocks for accurate font sizes
-            text_blocks = []
-            page_dict = page.get_text("dict")
-            for blk in page_dict.get("blocks", []):
-                if blk.get("type") == 0:  # text block
-                    bx0, by0, bx1, by1 = blk.get("bbox", (0, 0, 0, 0))
-                    # Check if block is inside a detected table
-                    cx = (bx0 + bx1) / 2.0
-                    cy = (by0 + by1) / 2.0
-                    in_tab = any(
-                        tx0 - 4 <= cx <= tx1 + 4 and ty0 - 4 <= cy <= ty1 + 4
-                        for (tx0, ty0, tx1, ty1) in all_table_bboxes
-                    )
-                    if in_tab:
-                        continue
-
-                    lines_str = []
-                    max_size = 11.0
-                    is_bold = False
-                    for line in blk.get("lines", []):
-                        spans_text = []
-                        for span in line.get("spans", []):
-                            st = span.get("text", "").strip()
-                            if st:
-                                spans_text.append(st)
-                                sz = float(span.get("size", 11.0))
-                                if sz > max_size:
-                                    max_size = sz
-                                font_flags = int(span.get("flags", 0))
-                                font_name = span.get("font", "").lower()
-                                if (font_flags & 16) or "bold" in font_name or "-bo" in font_name:
-                                    is_bold = True
-                        if spans_text:
-                            lines_str.append(" ".join(spans_text))
-                    full_text = "\n".join(lines_str).strip()
-                    if full_text:
-                        text_blocks.append({
-                            "bbox": (bx0, by0, bx1, by1),
-                            "text": full_text,
-                            "font_size": max_size,
-                            "is_bold": is_bold,
-                        })
-        else:
-            # Scanned PDF page (no embedded text) -> Run Windows OCR & image table detection!
-            fd_scan, scan_png_path = tempfile.mkstemp(suffix=".png")
-            with os.fdopen(fd_scan, "wb") as f_scan:
-                f_scan.write(page_png)
-            try:
-                ocr_words = run_ocr(scan_png_path)
-                grid_tabs = detect_grid_tables_in_image(scan_png_path, ocr_words)
-                tables.extend(grid_tabs)
+            if words:
+                # Also detect borderless/text-aligned tables outside already-detected bordered tables
                 existing_bboxes = [t["bbox"] for t in tables]
-                aligned_tabs = extract_tables_from_words(ocr_words, pix.width, pix.height, exclude_bboxes=existing_bboxes)
-                tables.extend(aligned_tabs)
+                aligned_tables = extract_tables_from_words(words, pw, ph, exclude_bboxes=existing_bboxes)
+                tables.extend(aligned_tables)
+                tables.sort(key=lambda t: t["bbox"][1])
+
                 all_table_bboxes = [t["bbox"] for t in tables]
-                text_blocks = words_to_text_blocks(ocr_words, exclude_bboxes=all_table_bboxes)
-            finally:
-                cleanup_files([scan_png_path])
+                # Extract text blocks outside tables using PyMuPDF dict blocks for accurate font sizes
+                text_blocks = []
+                page_dict = page.get_text("dict")
+                for blk in page_dict.get("blocks", []):
+                    if blk.get("type") == 0:  # text block
+                        bx0, by0, bx1, by1 = blk.get("bbox", (0, 0, 0, 0))
+                        # Check if block is inside a detected table
+                        cx = (bx0 + bx1) / 2.0
+                        cy = (by0 + by1) / 2.0
+                        in_tab = any(
+                            tx0 - 4 <= cx <= tx1 + 4 and ty0 - 4 <= cy <= ty1 + 4
+                            for (tx0, ty0, tx1, ty1) in all_table_bboxes
+                        )
+                        if in_tab:
+                            continue
 
-        # Extract embedded images from PDF page
-        embedded_images = []
-        try:
-            for img_info in page.get_images(full=True):
-                xref = img_info[0]
-                rects = page.get_image_rects(xref)
-                base_img = doc.extract_image(xref)
-                if base_img and base_img.get("image"):
-                    img_bytes = base_img["image"]
-                    # Convert to PNG via PIL to ensure compatibility with Word/Excel/PPTX
-                    with Image.open(io.BytesIO(img_bytes)) as pil_im:
-                        out_b = io.BytesIO()
-                        pil_im.convert("RGB").save(out_b, format="PNG")
-                        png_bytes = out_b.getvalue()
-                    bbox = tuple(rects[0]) if rects else (0.0, 0.0, 200.0, 150.0)
-                    embedded_images.append({"bbox": bbox, "bytes": png_bytes})
-        except Exception as e:
-            print(f"Warning extracting images on page {page_idx + 1}: {e}")
+                        lines_str = []
+                        max_size = 11.0
+                        is_bold = False
+                        for line in blk.get("lines", []):
+                            spans_text = []
+                            for span in line.get("spans", []):
+                                st = span.get("text", "").strip()
+                                if st:
+                                    spans_text.append(st)
+                                    sz = float(span.get("size", 11.0))
+                                    if sz > max_size:
+                                        max_size = sz
+                                    font_flags = int(span.get("flags", 0))
+                                    font_name = span.get("font", "").lower()
+                                    if (font_flags & 16) or "bold" in font_name or "-bo" in font_name:
+                                        is_bold = True
+                            if spans_text:
+                                lines_str.append(" ".join(spans_text))
+                        full_text = "\n".join(lines_str).strip()
+                        if full_text:
+                            text_blocks.append({
+                                "bbox": (bx0, by0, bx1, by1),
+                                "text": full_text,
+                                "font_size": max_size,
+                                "is_bold": is_bold,
+                            })
+            else:
+                # Scanned PDF page (no embedded text) -> Run OCR & image table detection!
+                from_ocr = True
+                fd_scan, scan_png_path = tempfile.mkstemp(suffix=".png")
+                with os.fdopen(fd_scan, "wb") as f_scan:
+                    f_scan.write(page_png)
+                try:
+                    ocr_words = run_ocr(scan_png_path)
+                    grid_tabs = detect_grid_tables_in_image(scan_png_path, ocr_words)
+                    tables.extend(grid_tabs)
+                    existing_bboxes = [t["bbox"] for t in tables]
+                    aligned_tabs = extract_tables_from_words(ocr_words, pix.width, pix.height, exclude_bboxes=existing_bboxes)
+                    tables.extend(aligned_tabs)
+                    all_table_bboxes = [t["bbox"] for t in tables]
+                    text_blocks = words_to_text_blocks(ocr_words, exclude_bboxes=all_table_bboxes)
+                    raw_text = "\n".join(tb["text"] for tb in text_blocks)
+                finally:
+                    cleanup_files([scan_png_path])
 
-        pages_data.append({
-            "page_num": page_idx + 1,
-            "width": pw,
-            "height": ph,
-            "tables": tables,
-            "text_blocks": text_blocks,
-            "images": embedded_images,
-            "page_png": page_png,
-        })
+            # Extract embedded images from PDF page
+            embedded_images = []
+            try:
+                for img_info in page.get_images(full=True):
+                    xref = img_info[0]
+                    rects = page.get_image_rects(xref)
+                    base_img = doc.extract_image(xref)
+                    if base_img and base_img.get("image"):
+                        img_bytes = base_img["image"]
+                        # Convert to PNG via PIL to ensure compatibility with Word/Excel/PPTX
+                        with Image.open(io.BytesIO(img_bytes)) as pil_im:
+                            out_b = io.BytesIO()
+                            pil_im.convert("RGB").save(out_b, format="PNG")
+                            png_bytes = out_b.getvalue()
+                        bbox = tuple(rects[0]) if rects else (0.0, 0.0, 200.0, 150.0)
+                        embedded_images.append({"bbox": bbox, "bytes": png_bytes})
+            except Exception as e:
+                print(f"Warning extracting images on page {page_idx + 1}: {e}")
 
-    doc.close()
+            pages_data.append({
+                "page_num": page_idx + 1,
+                "width": pw,
+                "height": ph,
+                "tables": tables,
+                "text_blocks": text_blocks,
+                "images": embedded_images,
+                "page_png": page_png,
+                "from_ocr": from_ocr,
+                "raw_text": raw_text,
+            })
+    finally:
+        doc.close()
+        if plumber_doc is not None:
+            try:
+                plumber_doc.close()
+            except Exception:
+                pass
     return pages_data
 
 
 # =====================================================================
 # 4. GENERATORS FOR EXCEL (.XLSX), WORD (.DOCX), POWERPOINT (.PPTX)
 # =====================================================================
-def try_parse_number(val: str):
-    """Attempts to parse a clean numeric string so Excel stores numbers as numbers."""
-    if not isinstance(val, str):
-        return val
-    s = val.strip()
-    if not s:
-        return ""
-    # Check standard integer or float (avoiding phone numbers or leading-zero codes like '0012')
-    if len(s) > 1 and s.startswith("0") and not s.startswith("0."):
-        return s
-    clean = s.replace("$", "").replace(",", "").strip()
-    if re.fullmatch(r"-?\d+(\.\d+)?", clean):
-        try:
-            return float(clean) if "." in clean else int(clean)
-        except Exception:
-            return s
-    return s
-
-
 def generate_excel(pages_data, output_path: str, mode: str = "all"):
-    """
-    Generates an Excel (.xlsx) file from analyzed pages_data.
-    mode: 'tables' (only detected tables) or 'all' (full document content + tables).
-    """
-    all_tables = []
-    for p in pages_data:
-        for t in p["tables"]:
-            all_tables.append((p["page_num"], t["rows"]))
-
-    if mode == "tables" and not all_tables:
-        raise HTTPException(
-            status_code=400,
-            detail="No se detectaron tablas en el archivo seleccionado. Si deseas convertir todo el contenido, elige la opciÃ³n 'Convertir todo el archivo'.",
-        )
-
-    workbook = xlsxwriter.Workbook(output_path)
-
-    # Formats
-    title_fmt = workbook.add_format({
-        "bold": True,
-        "font_size": 14,
-        "font_color": "#1E293B",
-        "bottom": 2,
-        "bottom_color": "#6366F1",
-    })
-    subtitle_fmt = workbook.add_format({
-        "bold": True,
-        "font_size": 11,
-        "font_color": "#4F46E5",
-    })
-    header_fmt = workbook.add_format({
-        "bold": True,
-        "font_color": "#FFFFFF",
-        "bg_color": "#4F46E5",
-        "border": 1,
-        "border_color": "#CBD5E1",
-        "valign": "vcenter",
-        "text_wrap": True,
-    })
-    cell_fmt = workbook.add_format({
-        "border": 1,
-        "border_color": "#CBD5E1",
-        "valign": "vcenter",
-        "text_wrap": True,
-    })
-    cell_alt_fmt = workbook.add_format({
-        "bg_color": "#F8FAFC",
-        "border": 1,
-        "border_color": "#CBD5E1",
-        "valign": "vcenter",
-        "text_wrap": True,
-    })
-    text_fmt = workbook.add_format({
-        "font_size": 11,
-        "valign": "top",
-        "text_wrap": True,
-    })
-    bold_text_fmt = workbook.add_format({
-        "bold": True,
-        "font_size": 12,
-        "font_color": "#0F172A",
-        "valign": "top",
-    })
-
-    def write_table_to_sheet(ws, start_row: int, rows):
-        col_widths = {}
-        for r_idx, row in enumerate(rows):
-            fmt = header_fmt if r_idx == 0 else (cell_alt_fmt if r_idx % 2 == 1 else cell_fmt)
-            for c_idx, val in enumerate(row):
-                parsed_val = val if r_idx == 0 else try_parse_number(val)
-                ws.write(start_row + r_idx, c_idx, parsed_val, fmt)
-                str_len = len(str(val or ""))
-                col_widths[c_idx] = max(col_widths.get(c_idx, 10), min(50, str_len + 4))
-        return start_row + len(rows), col_widths
-
-    if mode == "tables":
-        # Create one dedicated sheet per detected table
-        for idx, (page_num, rows) in enumerate(all_tables):
-            sheet_name = f"Tabla_{idx + 1}_Pag_{page_num}"[:31]
-            ws = workbook.add_worksheet(sheet_name)
-            ws.write(0, 0, f"Tabla {idx + 1} (ExtraÃ­da de PÃ¡gina {page_num})", subtitle_fmt)
-            _, col_widths = write_table_to_sheet(ws, 2, rows)
-            for c_idx, width in col_widths.items():
-                ws.set_column(c_idx, c_idx, width)
-    else:
-        # Mode == "all": Full document per page (text + tables + images in reading order)
-        for p in pages_data:
-            sheet_name = f"Pagina_{p['page_num']}"[:31]
-            ws = workbook.add_worksheet(sheet_name)
-            ws.write(0, 0, f"Contenido de PÃ¡gina {p['page_num']}", title_fmt)
-
-            # Combine text blocks and tables sorted by vertical position y0
-            elements = []
-            for tb in p["text_blocks"]:
-                elements.append({"type": "text", "y0": tb["bbox"][1], "data": tb})
-            for tab in p["tables"]:
-                elements.append({"type": "table", "y0": tab["bbox"][1], "data": tab})
-            elements.sort(key=lambda el: el["y0"])
-
-            curr_row = 2
-            max_col_widths = {0: 45}
-
-            if not elements and p["images"]:
-                # Visual/image-only page: insert the image into the sheet
-                img_stream = io.BytesIO(p["images"][0]["bytes"])
-                ws.insert_image(curr_row, 0, f"imagen_pag_{p['page_num']}.png", {"image_data": img_stream, "x_scale": 0.5, "y_scale": 0.5})
-            else:
-                for el in elements:
-                    if el["type"] == "text":
-                        tb = el["data"]
-                        fmt = bold_text_fmt if tb.get("is_bold") else text_fmt
-                        for line in tb["text"].split("\n"):
-                            if line.strip():
-                                ws.write(curr_row, 0, line.strip(), fmt)
-                                max_col_widths[0] = max(max_col_widths.get(0, 30), min(80, len(line.strip()) + 4))
-                                curr_row += 1
-                        curr_row += 1
-                    elif el["type"] == "table":
-                        rows = el["data"]["rows"]
-                        curr_row, col_w = write_table_to_sheet(ws, curr_row, rows)
-                        for c_idx, w_val in col_w.items():
-                            max_col_widths[c_idx] = max(max_col_widths.get(c_idx, 12), w_val)
-                        curr_row += 2
-
-            for c_idx, width in max_col_widths.items():
-                ws.set_column(c_idx, c_idx, width)
-
-        # Also add individual sheets for each detected table for convenience
-        for idx, (page_num, rows) in enumerate(all_tables):
-            sheet_name = f"Tabla_{idx + 1}"[:31]
-            ws = workbook.add_worksheet(sheet_name)
-            ws.write(0, 0, f"Tabla {idx + 1} (PÃ¡gina {page_num})", subtitle_fmt)
-            _, col_widths = write_table_to_sheet(ws, 2, rows)
-            for c_idx, width in col_widths.items():
-                ws.set_column(c_idx, c_idx, width)
-
-    workbook.close()
+    """Delegates Excel generation to openpyxl-based generator with exact numeric/currency formatting."""
+    generate_excel_openpyxl(pages_data, output_path, mode=mode)
 
 
 def set_docx_cell_background(cell, fill_hex: str):
@@ -1395,7 +1456,7 @@ async def convert_file(
     ext = file.filename.rsplit(".", 1)[-1].lower()
     target_format = target_format.lower().strip()
     mode = conversion_mode.lower().strip()
-    if mode not in ("all", "tables"):
+    if mode not in ("all", "tables", "agregados"):
         mode = "all"
 
     fd_in, in_path = tempfile.mkstemp(suffix=f".{ext}")
@@ -1410,32 +1471,43 @@ async def convert_file(
         "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "csv": "text/csv; charset=utf-8",
     }
+
+    download_filename = f"convertido.{target_format}"
 
     try:
         if ext == "pdf" or ext in IMAGE_EXTENSIONS:
-            if target_format in ("xlsx", "docx", "pptx"):
+            if target_format in ("xlsx", "csv", "docx", "pptx"):
                 pages_data = analyze_source_file(in_path, ext)
                 if target_format == "xlsx":
-                    generate_excel(pages_data, out_path, mode=mode)
+                    if mode == "agregados":
+                        full_text = "\n".join(p.get("raw_text", "") for p in pages_data)
+                        agregados_data = extract_agregados_data(pages_data, full_text, file.filename)
+                        generate_agregados_excel(agregados_data, out_path)
+                        download_filename = build_agregados_filename(agregados_data["metadata"])
+                    else:
+                        generate_excel(pages_data, out_path, mode=mode)
+                elif target_format == "csv":
+                    generate_csv_from_pages(pages_data, out_path)
                 elif target_format == "docx":
-                    generate_word(pages_data, out_path, mode=mode)
+                    generate_word(pages_data, out_path, mode="tables" if mode == "agregados" else mode)
                 elif target_format == "pptx":
-                    generate_pptx(in_path, ext, pages_data, out_path, mode=mode)
+                    generate_pptx(in_path, ext, pages_data, out_path, mode="tables" if mode == "agregados" else mode)
             elif ext in IMAGE_EXTENSIONS and target_format == "pdf":
                 image_to_pdf(in_path, out_path)
             else:
-                raise HTTPException(status_code=400, detail=f"ConversiÃ³n de .{ext} a .{target_format} no soportada.")
+                raise HTTPException(status_code=400, detail=f"Conversión de .{ext} a .{target_format} no soportada.")
 
         elif ext in ("docx", "pptx") and target_format == "pdf":
             office_to_pdf(in_path, out_path, ext)
 
         else:
-            raise HTTPException(status_code=400, detail=f"ConversiÃ³n de .{ext} a .{target_format} no soportada.")
+            raise HTTPException(status_code=400, detail=f"Conversión de .{ext} a .{target_format} no soportada.")
 
         media_type = MEDIA_TYPES.get(target_format, "application/octet-stream")
         background_tasks.add_task(cleanup_files, [in_path, out_path])
-        return FileResponse(out_path, media_type=media_type, filename=f"convertido.{target_format}")
+        return FileResponse(out_path, media_type=media_type, filename=download_filename)
 
     except HTTPException:
         cleanup_files([in_path, out_path])

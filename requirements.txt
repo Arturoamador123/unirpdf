@@ -2,9 +2,10 @@ fastapi
 uvicorn
 python-multipart
 pymupdf
+pdfplumber
 pillow
 numpy
 python-docx
 python-pptx
-xlsxwriter
+openpyxl
 pytesseract

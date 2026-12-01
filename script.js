@@ -3,11 +3,12 @@ document.addEventListener('DOMContentLoaded', () => {
     // 1) Si config.js define window.API_BASE_URL, se usa esa (backend en otro servidor).
     // 2) Si abres index.html desde tu PC (file://) o localhost:5500 etc., usa http://localhost:8001.
     // 3) Si la web está publicada y sirve el backend (mismo dominio), usa rutas relativas.
-    const API_BASE = (typeof window.API_BASE_URL === 'string' && window.API_BASE_URL.trim() !== '')
-        ? window.API_BASE_URL.trim().replace(/\/+$/, '')
-        : ((location.protocol === 'file:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1') && location.port !== '8001'
-            ? 'http://localhost:8001'
-            : '');
+    const isLocalHost = (location.hostname === 'localhost' || location.hostname === '127.0.0.1') && location.protocol !== 'file:';
+    const API_BASE = isLocalHost
+        ? ''
+        : ((typeof window.API_BASE_URL === 'string' && window.API_BASE_URL.trim() !== '')
+            ? window.API_BASE_URL.trim().replace(/\/+$/, '')
+            : (location.protocol === 'file:' ? 'http://localhost:8001' : ''));
 
     // --- Navigation Logic ---
     const navHome = document.getElementById('nav-home');
@@ -197,6 +198,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const ftSizeDown = document.getElementById('ft-size-down');
     const ftSizeUp = document.getElementById('ft-size-up');
     const ftColor = document.getElementById('ft-color');
+    const ftConfirm = document.getElementById('ft-confirm');
     const ftDelete = document.getElementById('ft-delete');
 
     let pdfDoc = null;
@@ -233,6 +235,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
+    let currentPageTextItems = [];
+
     function renderPage(num) {
         pdfDoc.getPage(num).then(page => {
             const scale = appContainer.classList.contains('fullscreen-active') ? 2.0 : 1.5;
@@ -251,6 +255,38 @@ document.addEventListener('DOMContentLoaded', () => {
             page.render(renderContext).promise.then(() => {
                 pageNumDisplay.textContent = num;
                 updateFloatingToolbarPosition();
+            });
+
+            // Extract text items & font metadata for automatic style detection
+            currentPageTextItems = [];
+            page.getTextContent().then(textContent => {
+                const styles = textContent.styles || {};
+                currentPageTextItems = (textContent.items || [])
+                    .filter(item => item.str && item.str.trim() !== '')
+                    .map(item => {
+                        const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+                        const fontSize = Math.hypot(tx[2], tx[3]) || (12 * scale);
+                        const styleInfo = styles[item.fontName] || {};
+                        let realFontName = styleInfo.fontFamily || item.fontName || '';
+                        try {
+                            if (page.commonObjs && page.commonObjs.has(item.fontName)) {
+                                const fontObj = page.commonObjs.get(item.fontName);
+                                if (fontObj && fontObj.name) realFontName += ' ' + fontObj.name;
+                            }
+                        } catch (_) {}
+                        const w = (item.width || 0) * scale;
+                        const h = fontSize;
+                        return {
+                            x: tx[4],
+                            y: tx[5] - h,
+                            w: Math.max(w, 8),
+                            h: h,
+                            fontSize: fontSize,
+                            fontInfo: realFontName.toLowerCase(),
+                        };
+                    });
+            }).catch(() => {
+                currentPageTextItems = [];
             });
         });
     }
@@ -404,16 +440,113 @@ document.addEventListener('DOMContentLoaded', () => {
         floatingToolbar.style.top = Math.max(0, (rect.top - containerRect.top - 45)) + 'px';
     }
 
+    function sampleInkColor(bx, by, boxW, boxH, tight) {
+        try {
+            const sx = Math.max(0, Math.round(tight ? bx : bx - 24));
+            const sy = Math.max(0, Math.round(tight ? by : by - 14));
+            const sw = Math.min(pdfRenderCanvas.width - sx, Math.max(8, Math.round(tight ? boxW : 48)));
+            const sh = Math.min(pdfRenderCanvas.height - sy, Math.max(8, Math.round(tight ? boxH : 28)));
+            if (sw <= 2 || sh <= 2) return '#000000';
+
+            const data = ctx.getImageData(sx, sy, sw, sh).data;
+            let bgR = 255, bgG = 255, bgB = 255;
+            let maxLum = -1;
+            for (let i = 0; i < data.length; i += 16) {
+                const lum = data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
+                if (lum > maxLum) {
+                    maxLum = lum;
+                    bgR = data[i]; bgG = data[i + 1]; bgB = data[i + 2];
+                }
+            }
+
+            const inkPixels = [];
+            for (let i = 0; i < data.length; i += 4) {
+                const r = data[i], g = data[i + 1], b = data[i + 2];
+                const diff = Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB);
+                if (diff > 65) {
+                    inkPixels.push([r, g, b, diff]);
+                }
+            }
+            if (!inkPixels.length) return '#000000';
+
+            inkPixels.sort((a, b) => b[3] - a[3]);
+            const core = inkPixels.slice(0, Math.max(1, Math.floor(inkPixels.length * 0.3)));
+            const mid = Math.floor(core.length / 2);
+            const medR = core.map(p => p[0]).sort((a, b) => a - b)[mid];
+            const medG = core.map(p => p[1]).sort((a, b) => a - b)[mid];
+            const medB = core.map(p => p[2]).sort((a, b) => a - b)[mid];
+            const toHex = n => ('0' + Math.max(0, Math.min(255, n)).toString(16)).slice(-2);
+            return '#' + toHex(medR) + toHex(medG) + toHex(medB);
+        } catch (_) {
+            return '#000000';
+        }
+    }
+
+    function detectStyleAtPoint(x, y) {
+        const result = {
+            font: 'helv',
+            cssFont: 'Calibri, Arial, Helvetica, sans-serif',
+            fontSize: 14,
+            color: '#000000',
+            isBold: false,
+            isItalic: false,
+        };
+
+        let nearest = null;
+        let bestDist = 140;
+
+        for (const item of currentPageTextItems) {
+            const dx = x < item.x ? item.x - x : (x > item.x + item.w ? x - (item.x + item.w) : 0);
+            const dy = y < item.y ? item.y - y : (y > item.y + item.h ? y - (item.y + item.h) : 0);
+            const dist = Math.hypot(dx, dy);
+            if (dist < bestDist) {
+                bestDist = dist;
+                nearest = item;
+            }
+        }
+
+        if (nearest) {
+            result.fontSize = Math.max(8, Math.min(72, Number(nearest.fontSize.toFixed(1))));
+            const fi = nearest.fontInfo;
+            if (fi.includes('courier') || fi.includes('mono') || fi.includes('consolas')) {
+                result.font = 'cour';
+                result.cssFont = '"Courier New", Courier, monospace';
+            } else if ((fi.includes('times') || fi.includes('serif') || fi.includes('georgia') || fi.includes('garamond')) && !fi.includes('sans-serif')) {
+                result.font = 'ti-ro';
+                result.cssFont = '"Times New Roman", Times, serif';
+            } else if (fi.includes('calibri')) {
+                result.font = 'helv';
+                result.cssFont = 'Calibri, "Segoe UI", Arial, sans-serif';
+            } else {
+                result.font = 'helv';
+                result.cssFont = 'Calibri, Arial, Helvetica, sans-serif';
+            }
+            if (fi.includes('bold') || fi.includes('black') || fi.includes('heavy') || fi.includes('semibold') || fi.includes('-bd')) {
+                result.isBold = true;
+            }
+            if (fi.includes('italic') || fi.includes('oblique')) {
+                result.isItalic = true;
+            }
+            result.color = sampleInkColor(nearest.x + 2, nearest.y + 2, Math.max(8, nearest.w - 4), Math.max(8, nearest.h - 2), true);
+        } else {
+            result.color = sampleInkColor(x, y, 48, 28, false);
+        }
+
+        return result;
+    }
+
     function addTextOverlay(x, y) {
+        const detected = detectStyleAtPoint(x, y);
         const boxWrapper = document.createElement('div');
         boxWrapper.className = 'pdf-overlay-box';
         boxWrapper.style.left = x + 'px';
         boxWrapper.style.top = y + 'px';
-        boxWrapper.style.fontSize = '14px';
-        boxWrapper.style.color = '#000000';
-        boxWrapper.style.fontWeight = 'normal';
-        boxWrapper.style.fontFamily = 'Arial, Helvetica, sans-serif';
-        boxWrapper.dataset.font = 'helv';
+        boxWrapper.style.fontSize = detected.fontSize + 'px';
+        boxWrapper.style.color = detected.color;
+        boxWrapper.style.fontWeight = detected.isBold ? 'bold' : 'normal';
+        boxWrapper.style.fontStyle = detected.isItalic ? 'italic' : 'normal';
+        boxWrapper.style.fontFamily = detected.cssFont;
+        boxWrapper.dataset.font = detected.font;
         boxWrapper.dataset.page = pageNum;
 
         const content = document.createElement('div');
@@ -498,15 +631,29 @@ document.addEventListener('DOMContentLoaded', () => {
         const toolbar = document.createElement('div');
         toolbar.className = 'image-toolbar';
         
+        const confirmImgBtn = document.createElement('button');
+        confirmImgBtn.innerText = '✓';
+        confirmImgBtn.className = 'ft-confirm-btn';
+        confirmImgBtn.title = 'Confirmar y soltar imagen';
+        confirmImgBtn.onclick = (e) => {
+            e.stopPropagation();
+            boxWrapper.style.border = '1px solid transparent';
+            toolbar.style.display = 'none';
+            resizeHandle.style.display = 'none';
+            boxWrapper.classList.add('confirmed');
+            setTimeout(() => boxWrapper.classList.remove('confirmed'), 700);
+        };
+
         const delBtn = document.createElement('button');
-        delBtn.innerText = '🗑️ Eliminar';
-        delBtn.style.color = '#ef4444';
+        delBtn.innerText = 'Eliminar';
+        delBtn.style.color = '#EF4444';
         delBtn.onclick = () => boxWrapper.remove();
         
         const bgBtn = document.createElement('button');
-        bgBtn.innerText = '🪄 Quitar Fondo';
+        bgBtn.innerText = 'Quitar fondo';
         bgBtn.onclick = () => removeWhiteBackground(img);
         
+        toolbar.appendChild(confirmImgBtn);
         toolbar.appendChild(bgBtn);
         toolbar.appendChild(delBtn);
         boxWrapper.appendChild(toolbar);
@@ -515,6 +662,12 @@ document.addEventListener('DOMContentLoaded', () => {
         const resizeHandle = document.createElement('div');
         resizeHandle.className = 'image-resize-handle';
         boxWrapper.appendChild(resizeHandle);
+
+        boxWrapper.addEventListener('dblclick', () => {
+            boxWrapper.style.border = '1px dashed var(--accent-primary)';
+            toolbar.style.display = 'flex';
+            resizeHandle.style.display = 'block';
+        });
 
         interactionLayer.appendChild(boxWrapper);
         
@@ -626,6 +779,18 @@ document.addEventListener('DOMContentLoaded', () => {
         if(val === 'cour') activeTextBox.style.fontFamily = '"Courier New", Courier, monospace';
     });
 
+    if (ftConfirm) {
+        ftConfirm.addEventListener('click', () => {
+            if (!activeTextBox) return;
+            const confirmedBox = activeTextBox;
+            const editable = confirmedBox.querySelector('[contenteditable]');
+            if (editable) editable.blur();
+            selectTextBox(null);
+            confirmedBox.classList.add('confirmed');
+            setTimeout(() => confirmedBox.classList.remove('confirmed'), 700);
+        });
+    }
+
     ftDelete.addEventListener('click', () => {
         if (!activeTextBox) return;
         activeTextBox.remove();
@@ -647,7 +812,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (text.trim() === '') return;
             
             const x = parseFloat(box.style.left) / scale;
-            const size = (parseInt(box.style.fontSize) || 14) / scale;
+            const size = (parseFloat(box.style.fontSize) || 14) / scale;
             const y = (parseFloat(box.style.top) / scale) + size; 
             
             const colorHex = rgbToHex(box.style.color);
@@ -746,6 +911,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const convertModeContainer = document.getElementById('convert-mode-container');
     const labelModeAll = document.getElementById('label-mode-all');
     const labelModeTables = document.getElementById('label-mode-tables');
+    const labelModeAgregados = document.getElementById('label-mode-agregados');
     const changeConvertFileBtn = document.getElementById('change-convert-file-btn');
     const startConvertBtn = document.getElementById('start-convert-btn');
     const converterLoading = document.getElementById('converter-loading');
@@ -754,11 +920,23 @@ document.addEventListener('DOMContentLoaded', () => {
     const supportedImages = ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'tiff', 'tif'];
 
     function updateModeUI() {
+        const target = convertTarget ? convertTarget.value : 'xlsx';
+        if (labelModeAgregados) {
+            labelModeAgregados.style.display = (target === 'xlsx') ? '' : 'none';
+            const agrRadio = labelModeAgregados.querySelector('input[type="radio"]');
+            if (target !== 'xlsx' && agrRadio && agrRadio.checked) {
+                const allRadio = labelModeAll ? labelModeAll.querySelector('input[type="radio"]') : null;
+                if (allRadio) allRadio.checked = true;
+            }
+        }
         const selectedRadio = document.querySelector('input[name="conversion-mode"]:checked');
         const modeVal = selectedRadio ? selectedRadio.value : 'all';
         if (labelModeAll && labelModeTables) {
             labelModeAll.classList.toggle('active', modeVal === 'all');
             labelModeTables.classList.toggle('active', modeVal === 'tables');
+        }
+        if (labelModeAgregados) {
+            labelModeAgregados.classList.toggle('active', modeVal === 'agregados');
         }
         // Mostrar selector de modo cuando la salida sea Excel, Word o PowerPoint
         if (convertModeContainer) {
@@ -800,12 +978,14 @@ document.addEventListener('DOMContentLoaded', () => {
             if (ext === 'pdf') {
                 convertTarget.innerHTML = `
                     <option value="xlsx">Excel (.xlsx)</option>
+                    <option value="csv">CSV para Excel (.csv)</option>
                     <option value="docx">Word (.docx)</option>
                     <option value="pptx">PowerPoint (.pptx)</option>
                 `;
             } else if (supportedImages.includes(ext)) {
                 convertTarget.innerHTML = `
                     <option value="xlsx">Excel (.xlsx)</option>
+                    <option value="csv">CSV para Excel (.csv)</option>
                     <option value="docx">Word (.docx)</option>
                     <option value="pptx">PowerPoint (.pptx)</option>
                     <option value="pdf">PDF (.pdf)</option>
@@ -859,6 +1039,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const mimeType = targetFormat === 'pdf' ? 'application/pdf' : 
                              targetFormat === 'docx' ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' :
                              targetFormat === 'pptx' ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation' :
+                             targetFormat === 'csv' ? 'text/csv;charset=utf-8;' :
                              targetFormat === 'xlsx' ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' : '';
             const blob = new Blob([arrayBuffer], { type: mimeType });
             const url = URL.createObjectURL(blob);
@@ -868,7 +1049,16 @@ document.addEventListener('DOMContentLoaded', () => {
             const dotIdx = converterFile.name.lastIndexOf('.');
             const originalName = dotIdx !== -1 ? converterFile.name.substring(0, dotIdx) : converterFile.name;
             const suffix = (conversionMode === 'tables' && targetFormat !== 'pdf') ? 'tablas' : 'convertido';
-            a.download = `${originalName}_${suffix}.${targetFormat}`;
+            let downloadName = `${originalName}_${suffix}.${targetFormat}`;
+
+            const disp = response.headers.get('Content-Disposition');
+            if (disp && conversionMode === 'agregados') {
+                const fnMatch = disp.match(/filename="?([^"]+)"?/i);
+                if (fnMatch && fnMatch[1]) {
+                    downloadName = fnMatch[1];
+                }
+            }
+            a.download = downloadName;
             
             document.body.appendChild(a);
             a.click();
