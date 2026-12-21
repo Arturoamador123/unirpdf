@@ -1089,7 +1089,10 @@ document.addEventListener('DOMContentLoaded', () => {
             converterFileInput.value = '';
         } catch (error) {
             console.error(error);
-            alert('Hubo un problema: ' + error.message);
+            const msg = (error.message === 'Failed to fetch')
+                ? 'El servidor en la nube está despertando o procesando demasiada carga. Espera unos segundos e intenta de nuevo.'
+                : error.message;
+            alert('Hubo un problema: ' + msg);
             converterLoading.style.display = 'none';
             converterOptions.style.display = 'block';
         }

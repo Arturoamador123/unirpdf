@@ -1,4 +1,5 @@
 import base64
+import gc
 import io
 import json
 import os
@@ -97,7 +98,11 @@ def _get_rapidocr_engine():
         _RAPID_OCR_TRIED = True
         try:
             from rapidocr_onnxruntime import RapidOCR as _RapidOCR
-            _RAPID_OCR_ENGINE = _RapidOCR()
+            _RAPID_OCR_ENGINE = _RapidOCR(
+                use_angle_cls=False,
+                intra_op_num_threads=1,
+                inter_op_num_threads=1,
+            )
         except Exception as e:
             print(f"RapidOCR init warning: {e}")
             _RAPID_OCR_ENGINE = None
@@ -1104,9 +1109,11 @@ def analyze_source_file(input_path: str, ext: str, vision_api_key: str = ""):
             pw = float(page.rect.width)
             ph = float(page.rect.height)
 
-            render_dpi = 200 if os.name != "nt" else 240
+            render_dpi = 150 if os.name != "nt" else 220
             pix = page.get_pixmap(dpi=render_dpi)
             page_png = pix.tobytes("png")
+            pix_w, pix_h = pix.width, pix.height
+            del pix
 
             tables = []
             # 1. Try pdfplumber first for accurate cell boundaries on native PDFs
@@ -1209,7 +1216,7 @@ def analyze_source_file(input_path: str, ext: str, vision_api_key: str = ""):
                         grid_tabs = detect_grid_tables_in_image(scan_png_path, ocr_words)
                         tables.extend(grid_tabs)
                         existing_bboxes = [t["bbox"] for t in tables]
-                        aligned_tabs = extract_tables_from_words(ocr_words, pix.width, pix.height, exclude_bboxes=existing_bboxes)
+                        aligned_tabs = extract_tables_from_words(ocr_words, pix_w, pix_h, exclude_bboxes=existing_bboxes)
                         tables.extend(aligned_tabs)
                         tables.sort(key=lambda t: t["bbox"][1])
                         all_table_bboxes = [t["bbox"] for t in tables]
@@ -1217,6 +1224,7 @@ def analyze_source_file(input_path: str, ext: str, vision_api_key: str = ""):
                         raw_text = "\n".join(tb["text"] for tb in text_blocks)
                     finally:
                         cleanup_files([scan_png_path])
+                        gc.collect()
 
             # Extract embedded images from PDF page
             embedded_images = []

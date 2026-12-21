@@ -14,4 +14,8 @@ COPY . .
 
 # Render/Railway/etc. definen PORT; por defecto 8001
 ENV PORT=8001
+ENV OMP_NUM_THREADS=1
+ENV OPENBLAS_NUM_THREADS=1
+ENV MKL_NUM_THREADS=1
+ENV MALLOC_TRIM_THRESHOLD_=65536
 CMD ["sh", "-c", "uvicorn main:app --app-dir backend --host 0.0.0.0 --port ${PORT}"]
