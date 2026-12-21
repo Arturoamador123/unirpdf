@@ -13,27 +13,32 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- Navigation Logic ---
     const navHome = document.getElementById('nav-home');
     const navUnifier = document.getElementById('nav-unifier');
+    const navSplitter = document.getElementById('nav-splitter');
     const navEditor = document.getElementById('nav-editor');
     const navConverter = document.getElementById('nav-converter');
     
     const homeView = document.getElementById('home-view');
     const unifierView = document.getElementById('unifier-view');
+    const splitterView = document.getElementById('splitter-view');
     const editorView = document.getElementById('editor-view');
     const converterView = document.getElementById('converter-view');
 
     // Cards
     const cardUnifier = document.getElementById('card-unifier');
+    const cardSplitter = document.getElementById('card-splitter');
     const cardEditor = document.getElementById('card-editor');
     const cardConverter = document.getElementById('card-converter');
 
     function hideAllViews() {
         homeView.style.display = 'none';
         unifierView.style.display = 'none';
+        if (splitterView) splitterView.style.display = 'none';
         editorView.style.display = 'none';
         converterView.style.display = 'none';
         
         if(navHome) navHome.classList.remove('active');
         navUnifier.classList.remove('active');
+        if (navSplitter) navSplitter.classList.remove('active');
         navEditor.classList.remove('active');
         navConverter.classList.remove('active');
     }
@@ -64,11 +69,19 @@ document.addEventListener('DOMContentLoaded', () => {
         converterView.style.display = 'block';
     }
 
+    function showSplitter() {
+        hideAllViews();
+        if (navSplitter) navSplitter.classList.add('active');
+        if (splitterView) splitterView.style.display = 'block';
+    }
+
     navUnifier.addEventListener('click', showUnifier);
+    if (navSplitter) navSplitter.addEventListener('click', showSplitter);
     navEditor.addEventListener('click', showEditor);
     navConverter.addEventListener('click', showConverter);
 
     if(cardUnifier) cardUnifier.addEventListener('click', showUnifier);
+    if(cardSplitter) cardSplitter.addEventListener('click', showSplitter);
     if(cardEditor) cardEditor.addEventListener('click', showEditor);
     if(cardConverter) cardConverter.addEventListener('click', showConverter);
 
@@ -1118,7 +1131,356 @@ document.addEventListener('DOMContentLoaded', () => {
         window.addEventListener('drop', preventDefaults, false);
     }
 
+    // --- Separador de PDFs Logic ---
+    const splitterFileInput = document.getElementById('splitter-file-input');
+    const splitterUploadSection = document.getElementById('splitter-upload-section');
+    const splitterOptions = document.getElementById('splitter-options');
+    const splitterFilename = document.getElementById('splitter-filename');
+    const splitterTotalPagesEl = document.getElementById('splitter-total-pages');
+    const labelSplitFixed = document.getElementById('label-split-fixed');
+    const labelSplitRanges = document.getElementById('label-split-ranges');
+    const splitFixedPanel = document.getElementById('split-fixed-panel');
+    const splitRangesPanel = document.getElementById('split-ranges-panel');
+    const splitIntervalInput = document.getElementById('split-interval-input');
+    const splitterRangesList = document.getElementById('splitter-ranges-list');
+    const addRangeBtn = document.getElementById('add-range-btn');
+    const splitRangesText = document.getElementById('split-ranges-text');
+    const splitterPreview = document.getElementById('splitter-preview');
+    const changeSplitFileBtn = document.getElementById('change-split-file-btn');
+    const startSplitBtn = document.getElementById('start-split-btn');
+    const splitterLoading = document.getElementById('splitter-loading');
+    const splitterPreviewCanvas = document.getElementById('splitter-preview-canvas');
+    const splitterPrevPageBtn = document.getElementById('splitter-prev-page');
+    const splitterNextPageBtn = document.getElementById('splitter-next-page');
+    const splitterCurPageEl = document.getElementById('splitter-cur-page');
+    const splitterMaxPageEl = document.getElementById('splitter-max-page');
+    const splitterPageBadge = document.getElementById('splitter-page-badge');
+    const splitterPagePills = document.getElementById('splitter-page-pills');
+
+    let splitterFile = null;
+    let splitterPdfDoc = null;
+    let splitterTotalPages = 0;
+    let splitterCurrentPage = 1;
+
+    function renderSplitterPreviewPage(num) {
+        if (!splitterPdfDoc || !splitterPreviewCanvas) return;
+        splitterCurrentPage = Math.max(1, Math.min(splitterTotalPages, num));
+        if (splitterCurPageEl) splitterCurPageEl.textContent = splitterCurrentPage;
+        if (splitterMaxPageEl) splitterMaxPageEl.textContent = splitterTotalPages;
+
+        if (splitterPagePills) {
+            splitterPagePills.querySelectorAll('.splitter-pill').forEach((btn, idx) => {
+                btn.classList.toggle('active', idx + 1 === splitterCurrentPage);
+            });
+        }
+
+        splitterPdfDoc.getPage(splitterCurrentPage).then(page => {
+            const viewport = page.getViewport({ scale: 1.0 });
+            const canvasCtx = splitterPreviewCanvas.getContext('2d');
+            splitterPreviewCanvas.width = viewport.width;
+            splitterPreviewCanvas.height = viewport.height;
+            page.render({ canvasContext: canvasCtx, viewport: viewport });
+        });
+        updateSplitterPageBadge();
+    }
+
+    function updateSplitterPageBadge() {
+        if (!splitterPageBadge || !splitterTotalPages) return;
+        const mode = getSplitMode();
+        let rangesList = [];
+        if (mode === 'fixed') {
+            const step = Math.max(1, parseInt(splitIntervalInput.value, 10) || 1);
+            for (let s = 1; s <= splitterTotalPages; s += step) {
+                rangesList.push([s, Math.min(splitterTotalPages, s + step - 1)]);
+            }
+        } else {
+            const res = collectCustomRanges();
+            if (!res.error) rangesList = res.ranges;
+        }
+
+        const matchIdx = rangesList.findIndex(([s, e]) => splitterCurrentPage >= s && splitterCurrentPage <= e);
+        if (matchIdx !== -1) {
+            const [s, e] = rangesList[matchIdx];
+            splitterPageBadge.textContent = `Archivo ${matchIdx + 1} (${s === e ? 'Pág. ' + s : 'Págs. ' + s + '-' + e})`;
+            splitterPageBadge.classList.remove('out-of-range');
+        } else {
+            splitterPageBadge.textContent = 'Fuera de rango';
+            splitterPageBadge.classList.add('out-of-range');
+        }
+    }
+
+    function buildSplitterPagePills() {
+        if (!splitterPagePills) return;
+        splitterPagePills.innerHTML = '';
+        const limit = Math.min(splitterTotalPages, 100);
+        for (let i = 1; i <= limit; i++) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'splitter-pill' + (i === 1 ? ' active' : '');
+            btn.textContent = i;
+            btn.addEventListener('click', () => renderSplitterPreviewPage(i));
+            splitterPagePills.appendChild(btn);
+        }
+    }
+
+    if (splitterPrevPageBtn) {
+        splitterPrevPageBtn.addEventListener('click', () => {
+            if (splitterCurrentPage > 1) renderSplitterPreviewPage(splitterCurrentPage - 1);
+        });
+    }
+    if (splitterNextPageBtn) {
+        splitterNextPageBtn.addEventListener('click', () => {
+            if (splitterCurrentPage < splitterTotalPages) renderSplitterPreviewPage(splitterCurrentPage + 1);
+        });
+    }
+
+    function getSplitMode() {
+        const checked = document.querySelector('input[name="split-mode"]:checked');
+        return checked ? checked.value : 'fixed';
+    }
+
+    function addRangeRow(startVal = 1, endVal = 1) {
+        if (!splitterRangesList) return;
+        const row = document.createElement('div');
+        row.className = 'range-row';
+
+        const lbl1 = document.createElement('span');
+        lbl1.textContent = 'De';
+        const inpStart = document.createElement('input');
+        inpStart.type = 'number';
+        inpStart.className = 'range-input range-start';
+        inpStart.min = 1;
+        inpStart.max = Math.max(1, splitterTotalPages);
+        inpStart.value = startVal;
+
+        const lbl2 = document.createElement('span');
+        lbl2.textContent = 'a';
+        const inpEnd = document.createElement('input');
+        inpEnd.type = 'number';
+        inpEnd.className = 'range-input range-end';
+        inpEnd.min = 1;
+        inpEnd.max = Math.max(1, splitterTotalPages);
+        inpEnd.value = endVal;
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'range-remove-btn';
+        delBtn.textContent = 'Quitar';
+        delBtn.addEventListener('click', () => {
+            row.remove();
+            updateSplitterPreview();
+        });
+
+        inpStart.addEventListener('input', updateSplitterPreview);
+        inpEnd.addEventListener('input', updateSplitterPreview);
+
+        row.append(lbl1, inpStart, lbl2, inpEnd, delBtn);
+        splitterRangesList.appendChild(row);
+        updateSplitterPreview();
+    }
+
+    function collectCustomRanges() {
+        const textVal = (splitRangesText ? splitRangesText.value : '').trim();
+        if (textVal) {
+            const out = [];
+            const parts = textVal.split(',').map(s => s.trim()).filter(Boolean);
+            for (const part of parts) {
+                const m = part.match(/^(\d+)\s*(?:-\s*(\d+))?$/);
+                if (!m) return { error: `Rango inválido: "${part}". Usa formato 1-3, 4, 5-8.` };
+                const s = parseInt(m[1], 10);
+                const e = m[2] ? parseInt(m[2], 10) : s;
+                if (s < 1 || e > splitterTotalPages || s > e) {
+                    return { error: `Rango fuera de límites (${s}-${e}). Máximo ${splitterTotalPages} páginas.` };
+                }
+                out.push([s, e]);
+            }
+            return { ranges: out };
+        }
+        const rows = splitterRangesList ? splitterRangesList.querySelectorAll('.range-row') : [];
+        const out = [];
+        for (const r of rows) {
+            const s = parseInt(r.querySelector('.range-start').value, 10);
+            const e = parseInt(r.querySelector('.range-end').value, 10);
+            if (isNaN(s) || isNaN(e) || s < 1 || e > splitterTotalPages || s > e) {
+                return { error: `Rango inválido (${s || '?'}-${e || '?'}). El PDF tiene ${splitterTotalPages} páginas.` };
+            }
+            out.push([s, e]);
+        }
+        if (!out.length) return { error: 'Agrega al menos un rango de páginas.' };
+        return { ranges: out };
+    }
+
+    function updateSplitterPreview() {
+        if (!splitterPreview || !splitterTotalPages) return;
+        const mode = getSplitMode();
+        if (labelSplitFixed && labelSplitRanges) {
+            labelSplitFixed.classList.toggle('active', mode === 'fixed');
+            labelSplitRanges.classList.toggle('active', mode === 'ranges');
+        }
+        if (splitFixedPanel && splitRangesPanel) {
+            splitFixedPanel.style.display = mode === 'fixed' ? 'flex' : 'none';
+            splitRangesPanel.style.display = mode === 'ranges' ? 'flex' : 'none';
+        }
+
+        if (mode === 'fixed') {
+            const step = Math.max(1, parseInt(splitIntervalInput.value, 10) || 1);
+            const parts = [];
+            for (let s = 1; s <= splitterTotalPages; s += step) {
+                const e = Math.min(splitterTotalPages, s + step - 1);
+                parts.push(s === e ? `Pág. ${s}` : `Págs. ${s}-${e}`);
+            }
+            const shown = parts.slice(0, 6).join(' · ') + (parts.length > 6 ? ` ... (+${parts.length - 6} más)` : '');
+            splitterPreview.textContent = `Se generarán ${parts.length} archivo(s): ${shown}`;
+        } else {
+            const res = collectCustomRanges();
+            if (res.error) {
+                splitterPreview.textContent = res.error;
+            } else {
+                const summary = res.ranges.map(([s, e]) => (s === e ? `Pág. ${s}` : `Págs. ${s}-${e}`)).join(' · ');
+                splitterPreview.textContent = `Se generarán ${res.ranges.length} archivo(s): ${summary}`;
+            }
+        }
+        updateSplitterPageBadge();
+    }
+
+    document.querySelectorAll('input[name="split-mode"]').forEach(r => r.addEventListener('change', updateSplitterPreview));
+    if (splitIntervalInput) splitIntervalInput.addEventListener('input', updateSplitterPreview);
+    if (splitRangesText) splitRangesText.addEventListener('input', updateSplitterPreview);
+    if (addRangeBtn) {
+        addRangeBtn.addEventListener('click', () => {
+            const rows = splitterRangesList.querySelectorAll('.range-row');
+            let nextStart = 1;
+            if (rows.length > 0) {
+                const lastEnd = parseInt(rows[rows.length - 1].querySelector('.range-end').value, 10) || 1;
+                nextStart = Math.min(splitterTotalPages, lastEnd + 1);
+            }
+            addRangeRow(nextStart, splitterTotalPages);
+        });
+    }
+
+    if (changeSplitFileBtn) {
+        changeSplitFileBtn.addEventListener('click', () => {
+            splitterFile = null;
+            splitterTotalPages = 0;
+            splitterFileInput.value = '';
+            splitterOptions.style.display = 'none';
+            splitterUploadSection.style.display = 'block';
+        });
+    }
+
+    if (splitterFileInput) {
+        splitterFileInput.addEventListener('change', (event) => {
+            const file = event.target.files[0];
+            if (!file) return;
+            if (!file.name.toLowerCase().endsWith('.pdf')) {
+                alert('Por favor selecciona un archivo PDF.');
+                splitterFileInput.value = '';
+                return;
+            }
+            splitterFile = file;
+            splitterFilename.textContent = file.name;
+
+            const reader = new FileReader();
+            reader.onload = function() {
+                const typedarray = new Uint8Array(this.result);
+                pdfjsLib.getDocument(typedarray).promise.then(doc => {
+                    splitterPdfDoc = doc;
+                    splitterTotalPages = doc.numPages;
+                    splitterTotalPagesEl.textContent = splitterTotalPages;
+                    if (splitIntervalInput) {
+                        splitIntervalInput.max = splitterTotalPages;
+                        splitIntervalInput.value = 1;
+                    }
+                    if (splitterRangesList) {
+                        splitterRangesList.innerHTML = '';
+                        const mid = Math.max(1, Math.floor(splitterTotalPages / 2));
+                        addRangeRow(1, mid);
+                        if (splitterTotalPages > 1) addRangeRow(mid + 1, splitterTotalPages);
+                    }
+                    if (splitRangesText) splitRangesText.value = '';
+                    buildSplitterPagePills();
+                    renderSplitterPreviewPage(1);
+                    updateSplitterPreview();
+                    splitterUploadSection.style.display = 'none';
+                    splitterOptions.style.display = 'block';
+                }).catch(() => {
+                    alert('No se pudo leer el PDF seleccionado.');
+                });
+            };
+            reader.readAsArrayBuffer(file);
+        });
+    }
+
+    if (startSplitBtn) {
+        startSplitBtn.addEventListener('click', async () => {
+            if (!splitterFile) return;
+            const mode = getSplitMode();
+            const formData = new FormData();
+            formData.append('file', splitterFile);
+            formData.append('split_mode', mode);
+
+            if (mode === 'fixed') {
+                const step = Math.max(1, parseInt(splitIntervalInput.value, 10) || 1);
+                formData.append('interval', String(step));
+            } else {
+                const res = collectCustomRanges();
+                if (res.error) {
+                    alert(res.error);
+                    return;
+                }
+                formData.append('ranges_json', JSON.stringify(res.ranges));
+            }
+
+            splitterOptions.style.display = 'none';
+            splitterLoading.style.display = 'block';
+
+            try {
+                const response = await fetch(API_BASE + '/api/split-pdf', {
+                    method: 'POST',
+                    body: formData,
+                });
+                if (!response.ok) {
+                    let detail = 'Error al dividir el PDF';
+                    try {
+                        const err = await response.json();
+                        detail = err.detail || detail;
+                    } catch (_) {}
+                    throw new Error(detail);
+                }
+
+                const blob = await response.blob();
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                let dlName = 'pdf_dividido.zip';
+                const disp = response.headers.get('Content-Disposition');
+                if (disp) {
+                    const m = disp.match(/filename="?([^"]+)"?/i);
+                    if (m && m[1]) dlName = m[1];
+                }
+                a.download = dlName;
+                document.body.appendChild(a);
+                a.click();
+                setTimeout(() => {
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                }, 100);
+
+                alert('PDF dividido correctamente.');
+                splitterLoading.style.display = 'none';
+                splitterUploadSection.style.display = 'block';
+                splitterFile = null;
+                splitterFileInput.value = '';
+            } catch (error) {
+                alert('Hubo un problema: ' + error.message);
+                splitterLoading.style.display = 'none';
+                splitterOptions.style.display = 'block';
+            }
+        });
+    }
+
     setupDragAndDrop('drop-zone', 'folder-input');
+    setupDragAndDrop('splitter-drop-zone', 'splitter-file-input');
     setupDragAndDrop('editor-drop-zone', 'editor-file-input');
     setupDragAndDrop('converter-drop-zone', 'converter-file-input');
 

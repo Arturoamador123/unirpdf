@@ -12,7 +12,7 @@ from openpyxl.formatting.rule import CellIsRule, FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from excel_utils import get_number_format, parse_numeric_value
+from .excel_utils import get_number_format, parse_numeric_value
 
 KNOWN_CARTERAS = [
     "BANRURAL",
@@ -140,7 +140,7 @@ def _map_agregados_headers(header_row: List[str]) -> Optional[Dict[str, int]]:
     for idx, h in enumerate(normed):
         if not h:
             continue
-        if "CALLMED" in h and ("COD" in h or "CLAVE" in h or "ID" in h):
+        if ("CALLMED" in h and ("COD" in h or "CLAVE" in h or "ID" in h)) or re.search(r"\bCPT\b", h):
             mapping.setdefault("cod_callmed", idx)
         elif "CALLMED" in h and ("DESC" in h or "NOMBRE" in h or "ESTUDIO" in h or "CONCEPTO" in h):
             mapping.setdefault("desc_callmed", idx)
@@ -153,6 +153,22 @@ def _map_agregados_headers(header_row: List[str]) -> Optional[Dict[str, int]]:
         elif "CON IVA" in h or "C/IVA" in h or "IVA INCLUIDO" in h or "TOTAL" in h:
             mapping.setdefault("con_iva", idx)
 
+    # Pair generic DESCRIPCION/DESCRPCION columns with the CODIGO/CPT column to their left
+    desc_indices = [
+        idx for idx, h in enumerate(normed)
+        if idx not in mapping.values() and ("DESC" in h or "DESCR" in h or "ESTUDIO" in h or "CONCEPTO" in h) and "TIPO DE" not in h
+    ]
+    if "cod_callmed" in mapping and "desc_callmed" not in mapping:
+        for d_idx in desc_indices:
+            if d_idx > mapping["cod_callmed"] and ("cod_prov" not in mapping or mapping["cod_callmed"] > mapping["cod_prov"] or d_idx < mapping["cod_prov"]):
+                mapping["desc_callmed"] = d_idx
+                break
+    if "cod_prov" in mapping and "desc_prov" not in mapping:
+        for d_idx in desc_indices:
+            if d_idx not in mapping.values() and d_idx > mapping["cod_prov"]:
+                mapping["desc_prov"] = d_idx
+                break
+
     # Secondary pass for generic headers when explicit 'PROVEEDOR'/'CALLMED' wasn't repeated
     if "cod_prov" not in mapping:
         for idx, h in enumerate(normed):
@@ -161,7 +177,7 @@ def _map_agregados_headers(header_row: List[str]) -> Optional[Dict[str, int]]:
                 break
     if "desc_prov" not in mapping:
         for idx, h in enumerate(normed):
-            if idx not in mapping.values() and ("DESC" in h or "ESTUDIO" in h or "CONCEPTO" in h or "SERVICIO" in h):
+            if idx not in mapping.values() and ("DESC" in h or "DESCR" in h or "ESTUDIO" in h or "CONCEPTO" in h or "SERVICIO" in h) and "TIPO DE" not in h:
                 mapping["desc_prov"] = idx
                 break
     if "cod_callmed" not in mapping:
@@ -171,7 +187,7 @@ def _map_agregados_headers(header_row: List[str]) -> Optional[Dict[str, int]]:
                 break
     if "desc_callmed" not in mapping:
         for idx, h in enumerate(normed):
-            if idx not in mapping.values() and ("DESC" in h or "HOMOLOG" in h or "CALLMED" in h):
+            if idx not in mapping.values() and ("DESC" in h or "DESCR" in h or "HOMOLOG" in h or "CALLMED" in h):
                 mapping["desc_callmed"] = idx
                 break
     if "costo_sin_iva" not in mapping:
@@ -180,14 +196,18 @@ def _map_agregados_headers(header_row: List[str]) -> Optional[Dict[str, int]]:
                 mapping["costo_sin_iva"] = idx
                 break
 
-    required = {"cod_prov", "desc_prov", "cod_callmed", "desc_callmed", "costo_sin_iva"}
+    required = {"cod_prov", "desc_prov", "costo_sin_iva"}
     if required.issubset(mapping.keys()):
         return mapping
 
-    # Positional fallback if table has exactly 5 or 6 columns and looks like an Agregados table
-    if len(header_row) in (5, 6):
+    # Positional fallback if table has 3, 4, 5 or 6 columns and looks like an Agregados table
+    if len(header_row) in (3, 4, 5, 6):
         joined = " ".join(normed)
-        if any(k in joined for k in ("CALLMED", "PROVEEDOR", "COSTO", "IVA", "CODIGO", "CLAVE")):
+        if any(k in joined for k in ("CALLMED", "PROVEEDOR", "COSTO", "IVA", "CODIGO", "CLAVE", "SERVICIO", "SUB TOTAL")):
+            if len(header_row) == 3:
+                return {"cod_prov": 0, "desc_prov": 1, "costo_sin_iva": 2}
+            if len(header_row) == 4:
+                return {"cod_prov": 0, "desc_prov": 1, "costo_sin_iva": 2, "con_iva": 3}
             pos_map = {
                 "cod_prov": 0,
                 "desc_prov": 1,

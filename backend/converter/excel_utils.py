@@ -196,6 +196,21 @@ def generate_excel_openpyxl(pages_data: List[dict], output_path: str, mode: str 
 
     def write_table_to_sheet(ws, start_row: int, rows: List[List[str]], has_header: bool = True) -> Tuple[int, dict]:
         col_widths = {}
+        code_cols = set()
+        currency_cols = set()
+        if has_header and rows:
+            for c_idx, h_val in enumerate(rows[0]):
+                h_up = re.sub(r"\s+", " ", str(h_val or "")).upper()
+                if any(k in h_up for k in ("CPT", "CODIG", "CLAVE", "RFC", "FOLIO", "MATRICULA")):
+                    code_cols.add(c_idx)
+                if any(k in h_up for k in ("COSTO", "PRECIO", "IMPORTE", "MONTO", "IVA", "SUBTOTAL", "TOTAL", "TARIFA")):
+                    currency_cols.add(c_idx)
+        # Also mark any column as currency if at least one data cell contains '$'
+        for r in (rows[1:] if has_header else rows):
+            for c_idx, v in enumerate(r):
+                if "$" in str(v or "") and c_idx not in code_cols:
+                    currency_cols.add(c_idx)
+
         for r_idx, row in enumerate(rows):
             excel_row = start_row + r_idx
             is_header = has_header and (r_idx == 0)
@@ -213,8 +228,10 @@ def generate_excel_openpyxl(pages_data: List[dict], output_path: str, mode: str 
                     cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
                     cell.number_format = "@"
                 else:
-                    parsed_val, is_curr, decs = parse_numeric_value(raw_val)
+                    parsed_val, is_curr, decs = parse_numeric_value(raw_val, force_text=(c_idx in code_cols))
                     is_num = isinstance(parsed_val, (int, float)) and not isinstance(parsed_val, bool)
+                    if is_num and c_idx in currency_cols:
+                        is_curr = True
                     cell.value = parsed_val
                     cell.font = cell_font
                     cell.fill = row_fill
