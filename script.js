@@ -67,12 +67,14 @@ document.addEventListener('DOMContentLoaded', () => {
         hideAllViews();
         navConverter.classList.add('active');
         converterView.style.display = 'block';
+        if (API_BASE) fetch(API_BASE + '/health').catch(() => {});
     }
 
     function showSplitter() {
         hideAllViews();
         if (navSplitter) navSplitter.classList.add('active');
         if (splitterView) splitterView.style.display = 'block';
+        if (API_BASE) fetch(API_BASE + '/health').catch(() => {});
     }
 
     navUnifier.addEventListener('click', showUnifier);

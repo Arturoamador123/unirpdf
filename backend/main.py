@@ -80,7 +80,12 @@ STATIC_FILES = {
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    try:
+        import rapidocr_onnxruntime  # noqa: F401
+        ocr_engine = "rapidocr"
+    except Exception as e:
+        ocr_engine = f"fallback ({e})"
+    return {"status": "ok", "ocr": ocr_engine}
 
 
 @app.get("/")

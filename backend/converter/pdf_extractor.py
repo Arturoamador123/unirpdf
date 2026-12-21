@@ -87,11 +87,21 @@ def run_tesseract_ocr(image_path: str):
         return []
 
 
-try:
-    from rapidocr_onnxruntime import RapidOCR as _RapidOCR
-    _RAPID_OCR_ENGINE = _RapidOCR()
-except Exception:
-    _RAPID_OCR_ENGINE = None
+_RAPID_OCR_ENGINE = None
+_RAPID_OCR_TRIED = False
+
+
+def _get_rapidocr_engine():
+    global _RAPID_OCR_ENGINE, _RAPID_OCR_TRIED
+    if not _RAPID_OCR_TRIED:
+        _RAPID_OCR_TRIED = True
+        try:
+            from rapidocr_onnxruntime import RapidOCR as _RapidOCR
+            _RAPID_OCR_ENGINE = _RapidOCR()
+        except Exception as e:
+            print(f"RapidOCR init warning: {e}")
+            _RAPID_OCR_ENGINE = None
+    return _RAPID_OCR_ENGINE
 
 
 def run_rapidocr(image_path: str):
@@ -99,10 +109,11 @@ def run_rapidocr(image_path: str):
     Open-source neural OCR (PaddleOCR via ONNX Runtime) — works offline with zero API keys.
     Returns list of word/segment tuples (x0, y0, x1, y1, text).
     """
-    if _RAPID_OCR_ENGINE is None:
+    engine = _get_rapidocr_engine()
+    if engine is None:
         return []
     try:
-        res, _ = _RAPID_OCR_ENGINE(image_path)
+        res, _ = engine(image_path)
         if not res:
             return []
         words_out = []
@@ -1093,7 +1104,8 @@ def analyze_source_file(input_path: str, ext: str, vision_api_key: str = ""):
             pw = float(page.rect.width)
             ph = float(page.rect.height)
 
-            pix = page.get_pixmap(dpi=260)
+            render_dpi = 200 if os.name != "nt" else 240
+            pix = page.get_pixmap(dpi=render_dpi)
             page_png = pix.tobytes("png")
 
             tables = []
