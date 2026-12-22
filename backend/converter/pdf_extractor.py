@@ -93,9 +93,11 @@ _RAPID_OCR_TRIED = False
 
 
 def _is_low_ram_container() -> bool:
-    """Detects <= 600 MB cgroup container limits (e.g. Render Free 512 MB) to avoid ONNX OOM crashes."""
+    """Detects Render Free or <= 600 MB cgroup container limits to avoid ONNX OOM/timeouts."""
     if os.name == "nt":
         return False
+    if os.environ.get("RENDER"):
+        return True
     for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
         try:
             with open(path, "r") as f:
