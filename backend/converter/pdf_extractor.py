@@ -92,10 +92,31 @@ _RAPID_OCR_ENGINE = None
 _RAPID_OCR_TRIED = False
 
 
+def _is_low_ram_container() -> bool:
+    """Detects <= 600 MB cgroup container limits (e.g. Render Free 512 MB) to avoid ONNX OOM crashes."""
+    if os.name == "nt":
+        return False
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(path, "r") as f:
+                val = f.read().strip()
+            if val.isdigit():
+                limit_mb = int(val) / (1024 * 1024)
+                if 0 < limit_mb <= 600:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def _get_rapidocr_engine():
     global _RAPID_OCR_ENGINE, _RAPID_OCR_TRIED
     if not _RAPID_OCR_TRIED:
         _RAPID_OCR_TRIED = True
+        if _is_low_ram_container():
+            print("Low-RAM container detected (<=600MB); using lightweight Tesseract + watermark cleaner.")
+            _RAPID_OCR_ENGINE = None
+            return None
         try:
             from rapidocr_onnxruntime import RapidOCR as _RapidOCR
             _RAPID_OCR_ENGINE = _RapidOCR(
