@@ -148,7 +148,23 @@ h1 {
     max-width: 65ch;
 }
 
-/* Home Cards */
+.engine-status {
+    display: inline-block;
+    margin-top: 8px;
+    padding: 4px 10px;
+    font-size: 0.78rem;
+    font-weight: 500;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background-color: var(--bg-elevated);
+    color: var(--text-secondary);
+}
+
+.engine-status.connected {
+    border-color: var(--accent-primary);
+    background-color: #14221C;
+    color: var(--accent-primary);
+}
 .cards-container {
     display: grid;
     grid-template-columns: repeat(2, 1fr);

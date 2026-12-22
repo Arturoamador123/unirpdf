@@ -36,15 +36,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function sendToExtension(payload, timeoutMs = 90000) {
         return new Promise((resolve) => {
-            if (!EXTENSION_ID || typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
-                resolve(null);
+            if (!EXTENSION_ID) {
+                resolve({ _noExtReason: 'EXTENSION_ID no configurado' });
+                return;
+            }
+            if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+                resolve({ _noExtReason: 'El navegador o externally_connectable no expuso chrome.runtime en esta URL' });
                 return;
             }
             let done = false;
             const timer = setTimeout(() => {
                 if (!done) {
                     done = true;
-                    resolve(null);
+                    resolve({ _noExtReason: 'Tiempo de espera agotado esperando respuesta de la extensión' });
                 }
             }, timeoutMs);
             try {
@@ -53,24 +57,43 @@ document.addEventListener('DOMContentLoaded', () => {
                     done = true;
                     clearTimeout(timer);
                     if (chrome.runtime.lastError) {
-                        resolve(null);
+                        resolve({ _noExtReason: chrome.runtime.lastError.message || 'Extensión no responde' });
                     } else {
-                        resolve(response || null);
+                        resolve(response || { _noExtReason: 'La extensión respondió vacío' });
                     }
                 });
-            } catch (_) {
+            } catch (err) {
                 if (!done) {
                     done = true;
                     clearTimeout(timer);
-                    resolve(null);
+                    resolve({ _noExtReason: err.message || 'Error al llamar a la extensión' });
                 }
             }
         });
     }
 
     async function isExtensionAvailable() {
-        const res = await sendToExtension({ action: 'ping' }, 1200);
+        const res = await sendToExtension({ action: 'ping' }, 3500);
         return Boolean(res && res.ok);
+    }
+
+    async function refreshEngineStatus() {
+        const statusEl = document.getElementById('converter-engine-status');
+        if (!statusEl) return;
+        if (isLocalHost) {
+            statusEl.textContent = 'Motor: Servidor local (RapidOCR)';
+            statusEl.classList.add('connected');
+            return;
+        }
+        const res = await sendToExtension({ action: 'ping' }, 3500);
+        if (res && res.ok) {
+            statusEl.textContent = 'Motor: Extensión local conectada (sin ventana)';
+            statusEl.classList.add('connected');
+        } else {
+            const reason = (res && res._noExtReason) ? res._noExtReason : 'No detectada';
+            statusEl.textContent = `Motor: Nube Render (Extensión no conectada: ${reason})`;
+            statusEl.classList.remove('connected');
+        }
     }
 
     // --- Navigation Logic ---
@@ -130,6 +153,7 @@ document.addEventListener('DOMContentLoaded', () => {
         hideAllViews();
         navConverter.classList.add('active');
         converterView.style.display = 'block';
+        refreshEngineStatus();
         if (API_BASE) fetch(API_BASE + '/health').catch(() => {});
     }
 
