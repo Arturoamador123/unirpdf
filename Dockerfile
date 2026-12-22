@@ -11,9 +11,11 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+RUN chmod -R 777 /app
 
-# Render/Railway/etc. definen PORT; por defecto 8001
-ENV PORT=8001
+# Hugging Face Spaces usa 7860; Render/Railway definen PORT automáticamente
+ENV PORT=7860
+ENV HOME=/tmp
 ENV OMP_NUM_THREADS=1
 ENV OPENBLAS_NUM_THREADS=1
 ENV MKL_NUM_THREADS=1
