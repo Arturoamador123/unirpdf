@@ -3,3 +3,4 @@
 // - En Vercel (que solo muestra la página) pon aquí la URL HTTPS de tu backend, por ejemplo:
 //   window.API_BASE_URL = 'https://unirpdf-backend.onrender.com';
 window.API_BASE_URL = 'https://unirpdf-h3af.onrender.com/';
+window.EXTENSION_ID = 'eicidoelmgaogcmpplipjfgeelappkji';

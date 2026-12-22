@@ -9,6 +9,69 @@ document.addEventListener('DOMContentLoaded', () => {
         : ((typeof window.API_BASE_URL === 'string' && window.API_BASE_URL.trim() !== '')
             ? window.API_BASE_URL.trim().replace(/\/+$/, '')
             : (location.protocol === 'file:' ? 'http://localhost:8001' : ''));
+    const EXTENSION_ID = (typeof window.EXTENSION_ID === 'string') ? window.EXTENSION_ID.trim() : '';
+
+    function fileToBase64(file) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+                const res = String(reader.result || '');
+                const idx = res.indexOf(',');
+                resolve(idx !== -1 ? res.slice(idx + 1) : res);
+            };
+            reader.onerror = () => reject(new Error('No se pudo leer el archivo.'));
+            reader.readAsDataURL(file);
+        });
+    }
+
+    function base64ToBlob(b64, mimeType) {
+        const binStr = atob(b64);
+        const len = binStr.length;
+        const bytes = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+            bytes[i] = binStr.charCodeAt(i);
+        }
+        return new Blob([bytes], { type: mimeType || 'application/octet-stream' });
+    }
+
+    function sendToExtension(payload, timeoutMs = 90000) {
+        return new Promise((resolve) => {
+            if (!EXTENSION_ID || typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+                resolve(null);
+                return;
+            }
+            let done = false;
+            const timer = setTimeout(() => {
+                if (!done) {
+                    done = true;
+                    resolve(null);
+                }
+            }, timeoutMs);
+            try {
+                chrome.runtime.sendMessage(EXTENSION_ID, payload, (response) => {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(timer);
+                    if (chrome.runtime.lastError) {
+                        resolve(null);
+                    } else {
+                        resolve(response || null);
+                    }
+                });
+            } catch (_) {
+                if (!done) {
+                    done = true;
+                    clearTimeout(timer);
+                    resolve(null);
+                }
+            }
+        });
+    }
+
+    async function isExtensionAvailable() {
+        const res = await sendToExtension({ action: 'ping' }, 1200);
+        return Boolean(res && res.ok);
+    }
 
     // --- Navigation Logic ---
     const navHome = document.getElementById('nav-home');
@@ -1036,43 +1099,66 @@ document.addEventListener('DOMContentLoaded', () => {
         formData.append('conversion_mode', conversionMode);
         
         try {
-            const response = await fetch(API_BASE + '/api/convert', {
-                method: 'POST',
-                body: formData
-            });
-
-            if (!response.ok) {
-                let detail = 'Error en la conversión';
-                try {
-                    const err = await response.json();
-                    detail = err.detail || detail;
-                } catch (_) {}
-                throw new Error(detail);
-            }
-
-            const arrayBuffer = await response.arrayBuffer();
             const mimeType = targetFormat === 'pdf' ? 'application/pdf' : 
                              targetFormat === 'docx' ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' :
                              targetFormat === 'pptx' ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation' :
                              targetFormat === 'csv' ? 'text/csv;charset=utf-8;' :
                              targetFormat === 'xlsx' ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' : '';
-            const blob = new Blob([arrayBuffer], { type: mimeType });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            
+
             const dotIdx = converterFile.name.lastIndexOf('.');
             const originalName = dotIdx !== -1 ? converterFile.name.substring(0, dotIdx) : converterFile.name;
             const suffix = (conversionMode === 'tables' && targetFormat !== 'pdf') ? 'tablas' : 'convertido';
             let downloadName = `${originalName}_${suffix}.${targetFormat}`;
+            let blob = null;
 
-            const disp = response.headers.get('Content-Disposition');
-            if (disp && conversionMode === 'agregados') {
-                const fnMatch = disp.match(/filename="?([^"]+)"?/i);
-                if (fnMatch && fnMatch[1]) {
-                    downloadName = fnMatch[1];
+            // If running on web (Vercel) and the user's hidden Chrome/Edge extension is installed, process locally via extension
+            if (!isLocalHost && await isExtensionAvailable()) {
+                const fileB64 = await fileToBase64(converterFile);
+                const extResp = await sendToExtension({
+                    action: 'convert_pdf',
+                    file_base64: fileB64,
+                    filename: converterFile.name,
+                    target_format: targetFormat,
+                    conversion_mode: conversionMode
+                });
+                if (extResp && extResp.ok && extResp.file_base64) {
+                    blob = base64ToBlob(extResp.file_base64, mimeType);
+                    if (extResp.filename) downloadName = extResp.filename;
+                } else if (extResp && extResp.error) {
+                    throw new Error(extResp.error);
                 }
             }
+
+            if (!blob) {
+                const response = await fetch(API_BASE + '/api/convert', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                if (!response.ok) {
+                    let detail = 'Error en la conversión';
+                    try {
+                        const err = await response.json();
+                        detail = err.detail || detail;
+                    } catch (_) {}
+                    throw new Error(detail);
+                }
+
+                const arrayBuffer = await response.arrayBuffer();
+                blob = new Blob([arrayBuffer], { type: mimeType });
+
+                const disp = response.headers.get('Content-Disposition');
+                if (disp && conversionMode === 'agregados') {
+                    const fnMatch = disp.match(/filename="?([^"]+)"?/i);
+                    if (fnMatch && fnMatch[1]) {
+                        downloadName = fnMatch[1];
+                    }
+                }
+            }
+
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
             a.download = downloadName;
             
             document.body.appendChild(a);
@@ -1440,29 +1526,53 @@ document.addEventListener('DOMContentLoaded', () => {
             splitterLoading.style.display = 'block';
 
             try {
-                const response = await fetch(API_BASE + '/api/split-pdf', {
-                    method: 'POST',
-                    body: formData,
-                });
-                if (!response.ok) {
-                    let detail = 'Error al dividir el PDF';
-                    try {
-                        const err = await response.json();
-                        detail = err.detail || detail;
-                    } catch (_) {}
-                    throw new Error(detail);
+                let blob = null;
+                let dlName = 'pdf_dividido.zip';
+
+                if (!isLocalHost && await isExtensionAvailable()) {
+                    const fileB64 = await fileToBase64(splitterFile);
+                    const extResp = await sendToExtension({
+                        action: 'split_pdf',
+                        file_base64: fileB64,
+                        filename: splitterFile.name,
+                        split_mode: mode,
+                        interval: mode === 'fixed' ? (parseInt(splitIntervalInput.value, 10) || 1) : 1,
+                        ranges: mode === 'ranges' ? JSON.parse(formData.get('ranges_json') || '[]') : []
+                    });
+                    if (extResp && extResp.ok && extResp.file_base64) {
+                        const extMime = (extResp.filename || '').endsWith('.pdf') ? 'application/pdf' : 'application/zip';
+                        blob = base64ToBlob(extResp.file_base64, extMime);
+                        if (extResp.filename) dlName = extResp.filename;
+                    } else if (extResp && extResp.error) {
+                        throw new Error(extResp.error);
+                    }
                 }
 
-                const blob = await response.blob();
+                if (!blob) {
+                    const response = await fetch(API_BASE + '/api/split-pdf', {
+                        method: 'POST',
+                        body: formData,
+                    });
+                    if (!response.ok) {
+                        let detail = 'Error al dividir el PDF';
+                        try {
+                            const err = await response.json();
+                            detail = err.detail || detail;
+                        } catch (_) {}
+                        throw new Error(detail);
+                    }
+
+                    blob = await response.blob();
+                    const disp = response.headers.get('Content-Disposition');
+                    if (disp) {
+                        const m = disp.match(/filename="?([^"]+)"?/i);
+                        if (m && m[1]) dlName = m[1];
+                    }
+                }
+
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
                 a.href = url;
-                let dlName = 'pdf_dividido.zip';
-                const disp = response.headers.get('Content-Disposition');
-                if (disp) {
-                    const m = disp.match(/filename="?([^"]+)"?/i);
-                    if (m && m[1]) dlName = m[1];
-                }
                 a.download = dlName;
                 document.body.appendChild(a);
                 a.click();
